@@ -39,6 +39,9 @@ options ua_apollo input_strips=1 period_irq=1 period_irq_floor_us=500
   a 1 ms kernel timer. Buffers below 128 needed it on the machine above.
 - **`period_irq_floor_us=500`**: the timer may fire every 0.5 ms, which allows buffers of 32 at
   44.1/48 kHz and of 64 at 88.2/96 kHz.
+  - Only on an Apollo whose firmware has the period-timer interrupt: `fw_v2 1` in
+    `/proc/asound/cardN/period_irq`. Others stay on the 1 ms timer (64 at 48 kHz) whatever these
+    options say.
   - The default, 1000, keeps it to once a millisecond: 64 at 48 kHz, 128 at 96.
   - 250 allows 32 at 96 kHz, which wasn't stable in the test above.
 
@@ -127,10 +130,100 @@ frames between GPUs stalls the whole machine for about 0.2 ms each time.
 
 ## REAPER
 
-- **Turn off live FX multiprocessing** (Preferences, Audio, Buffering) for small buffers. At 64,
-  xruns went from about 700 to about 140 per 30 s with a heavy amp sim through yabridge.
+- **Windows plug-ins through yabridge: use the VST3 version** where there is one, and **turn live FX
+  multiprocessing on** (Preferences, Audio, Buffering).
+  - With several armed tracks each running a Wine plug-in, most of REAPER's cycle is spent waiting for
+    yabridge round trips one after another. Multiprocessing lets them overlap.
+  - At 32 with Neural DSP Archetype on several armed tracks: 21 missed deadlines in 2 minutes with it
+    off, 0 with it on; the slowest cycle went from 906 to 414 µs of the 667 µs period.
+  - Earlier, with a single heavy amp sim at 64, turning it **off** helped (about 700 to 140 xruns per
+    30 s). Measure both on your own session.
+- **Arm only the tracks you are recording.** An armed, monitored track runs its plug-ins live,
+  inside every period (0.67 ms at 32). Tracks that only play back are rendered ahead and barely
+  count. With six armed tracks each running an amp sim through Wine, pops at 32 were common. Use
+  64 for sessions that need many armed tracks.
+- **Anticipative FX processing** made no difference for tracking in these tests.
 - **Recording offset**: leave REAPER's own output and input offsets at 0. The reported latency
   above lines recordings up.
+
+## Static on everything after a glitch
+
+- **Symptom.** All audio through the Apollo (the DAW, a browser, everything) turns to static or a
+  distorted crackle, and stays that way until the stream restarts. In REAPER, arming a track or
+  restarting playback often clears it. It was seen most after starting REAPER and pressing play.
+- **Cause.** The Apollo fetches playback about 8-12 frames (at 48 kHz) ahead of the position the
+  driver reports. Depending on how a stream starts, or after one late graph cycle, PipeWire can be
+  writing too close to that position. ALSA does not count that as an underrun, so the Apollo keeps
+  playing a mix of new audio and old ring contents.
+  - Measured with a sine through the Virtual loop: with 8 frames or fewer queued, 90% of 0.1 s
+    windows came back garbled; with 12 or more, under 1%.
+  - The DAW's own output and PipeWire's mix were clean while it happened.
+- **Static is not the same as pops.** Static lasts until something restarts the stream. Short pops
+  and clicks are cycles that finished late (see [REAPER](#reaper)). Headroom fixes the first and
+  does nothing for the second; a bigger buffer is what helps pops.
+
+### Output headroom
+
+The fix is headroom on the Apollo's output: PipeWire keeps that many extra frames queued, so the
+queue stays clear of the zone the Apollo reads ahead into. Each frame of headroom adds exactly one
+frame of output latency. It is 0 by default (PipeWire's own default): not every machine needs it,
+and the cost is latency.
+
+Round trip at 48 kHz, buffer 32, cable from Line Out 3 to Input 1:
+
+| Headroom | Round trip | Added |
+|---|---|---|
+| 0 | 191 frames, 3.98 ms | — (static after some stream starts) |
+| 12 | 203 frames, 4.23 ms | 0.25 ms |
+| 16 | 207 frames, 4.31 ms | 0.33 ms |
+| 24 | 215 frames, 4.48 ms | 0.50 ms |
+| 32 | 223 frames, 4.65 ms | 0.67 ms |
+
+24 is the 16-frame step in between, not measured on its own.
+
+**Finding the value for your machine:**
+
+1. Stay at 0 unless you get the static.
+2. If you do, start at 16. It lifts the lowest queue seen in the static state (1-4 frames) above
+   the 12 that played clean.
+3. If the static still comes back, go up in steps of 8. 32 stopped it in daily use on the machine
+   above.
+4. Test the way it usually starts: restart the DAW, press play, arm and disarm tracks.
+
+**Changing it while you experiment.** `tools/apollo-headroom.py` runs as a user service. It keeps the
+headroom at the value in `~/.config/open-apollo/latency.json`, puts it back after a PipeWire restart
+or an Apollo power cycle, and applies a change within a second (with a short dropout while the
+stream restarts, so change it between takes):
+
+```
+install -Dm755 tools/apollo-headroom.py ~/.local/bin/apollo-headroom
+install -Dm644 configs/systemd/open-apollo-headroom.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now open-apollo-headroom
+```
+
+The first run creates `~/.config/open-apollo/latency.json` with `{ "output_headroom": 0 }`. Edit
+the number and save. `journalctl --user -u open-apollo-headroom` shows what it applied. To stop it:
+`systemctl --user disable --now open-apollo-headroom` (the headroom stays until the next PipeWire
+restart).
+
+**Without the service**, set it in WirePlumber, for example
+`/etc/wireplumber/wireplumber.conf.d/52-ua-apollo-headroom.conf`. It applies when WirePlumber
+starts:
+
+```
+monitor.alsa.rules = [
+  { matches = [ { node.name = "~alsa_output.*", alsa.driver_name = "ua_apollo" } ]
+    actions = { update-props = { api.alsa.headroom = 16 } } }
+]
+```
+
+### What did not help
+
+- **An XRUN from the driver when the queue gets that low.** PipeWire restarts the stream with only a
+  few frames queued, so it underruns again, hundreds of times a second: much worse crackle.
+- **JACK (jackd) instead of PipeWire.** It keeps the same one to two periods queued and gets no
+  underrun report from the driver either. `-n 3` adds a whole period (0.67 ms at 32), the same as
+  headroom 32.
 
 ## Measuring your own round trip
 

@@ -172,4 +172,6 @@ At 96 kHz, buffer 64 measured 227 frames (2.4 ms), clean. Details are in
   - Under investigation.
 - **96 kHz with a buffer of 32** (`period_irq_floor_us=250`) runs, but glitches about once every
   3 seconds.
-- **REAPER sounded fuzzy after its window was maximized**, once. Under investigation.
+- **Static on all audio after a glitch**, often right after starting REAPER and pressing play.
+  Cleared by arming a track. See
+  [Low latency: static on everything after a glitch](low-latency.md#static-on-everything-after-a-glitch).
