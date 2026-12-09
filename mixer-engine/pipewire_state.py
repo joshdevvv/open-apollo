@@ -30,6 +30,8 @@ import subprocess
 PREFIX = "/openapollo/pipewire"
 # The driver's module parameters
 DRIVER_PARAMS = "/sys/module/ua_apollo/parameters"
+# The driver's per-card state (/proc/asound/cardN/period_irq)
+ASOUND = "/proc/asound"
 # The shortest period the driver offers (ua_pcm_hw periods_max 256 with the
 # 8192-frame ring); what it runs at a rate is apollo_min_quantum()
 APOLLO_MIN_QUANTUM = 32
@@ -70,15 +72,32 @@ def driver_param(name, root=None):
         return None
 
 
-def apollo_min_quantum(rate, read=driver_param) -> int:
-    """The shortest power-of-two quantum the driver runs at `rate`: its
-    ua_pcm_period_rule() floor, the period interrupt's period_irq_floor_us
-    (250-1000 us) with period_irq=1, else the 1 ms hrtimer.  A forced
-    quantum below it makes PipeWire re-open the Apollo on every graph
-    change.  64 at 48 kHz by default, 32 with period_irq_floor_us=500."""
+def card_fw_v2(card, root=None) -> bool:
+    """Whether ALSA card `card` has the period-timer interrupt block
+    (`fw_v2 1` in /proc/asound/cardN/period_irq).  False when the card is
+    unknown or the driver does not say."""
+    if card is None:
+        return False
+    try:
+        with open(os.path.join(root or ASOUND, f"card{card}", "period_irq")) as f:
+            m = re.search(r"^fw_v2 (\d+)$", f.read(), re.MULTILINE)
+    except OSError:
+        return False
+    return bool(m and int(m.group(1)))
+
+
+def apollo_min_quantum(rate, read=driver_param, card=None, fw_v2=card_fw_v2) -> int:
+    """The shortest power-of-two quantum the driver runs at `rate` on ALSA
+    card `card`: its ua_pcm_period_rule() floor, the period interrupt's
+    period_irq_floor_us (250-1000 us) when period_irq=1 and the card has
+    the interrupt block (fw_v2), else the 1 ms hrtimer.  A forced quantum
+    below it makes PipeWire re-open the Apollo on every graph change.
+    64 at 48 kHz by default, 32 with period_irq_floor_us=500 on a fw_v2
+    card."""
     floor = read("period_irq_floor_us")
     us = 1000
-    if read("period_irq") in ("Y", "1") and floor and floor.isdigit():
+    if read("period_irq") in ("Y", "1") and floor and floor.isdigit() and \
+            fw_v2(card):
         us = min(max(int(floor), 250), 1000)
     try:
         rate = int(rate) or 48000
@@ -114,16 +133,33 @@ def set_driver_delay_comp(samples: int, root=None) -> bool:
         return False
 
 
-def latency_updates(objs, capture: int, playback: int):
-    """[(node id, frames)]: the Apollo ALSA nodes whose ProcessLatency is
-    not `capture` (sources) / `playback` (sinks) frames.  PipeWire adds the
-    quantum and hands the sum to its clients as port latency (JACK's
-    latency range, which a DAW uses for its recording offset)."""
+def node_card(props):
+    """The ALSA card number of a node's props (api.alsa.pcm.card, else the
+    card in api.alsa.path "hw:N,..."), or None."""
+    v = props.get("api.alsa.pcm.card")
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.isdigit():
+        return int(v)
+    m = re.match(r"hw:(\d+)", str(props.get("api.alsa.path") or ""))
+    return int(m.group(1)) if m else None
+
+
+def latency_updates(objs, card, capture: int, playback: int):
+    """[(node id, frames)]: the ALSA nodes of Apollo card `card` whose
+    ProcessLatency is not `capture` (sources) / `playback` (sinks) frames.
+    PipeWire adds the quantum and hands the sum to its clients as port
+    latency (JACK's latency range, which a DAW uses for its recording
+    offset).  Another Apollo's nodes are left alone: its own daemon sets
+    them.  None when the card is not known."""
     out = []
+    if card is None:
+        return out
     for o in objs or []:
         info = o.get("info") or {}
         p = info.get("props") or {}
-        if o.get("type") != _NODE or p.get("alsa.driver_name") != "ua_apollo":
+        if o.get("type") != _NODE or p.get("alsa.driver_name") != "ua_apollo" \
+                or node_card(p) != card:
             continue
         cls = p.get("media.class", "")
         want = capture if "Source" in cls else playback if "Sink" in cls else None
@@ -298,6 +334,7 @@ class PipeWireState:
     def __init__(self, run=run_tool, locate=locate):
         self.run, self.locate = run, locate
         self.env = None
+        self.card = None    # the ALSA card of the last poll
         self.values = {k: v for k, (_, v) in _DEFAULTS.items()}
 
     @property
@@ -306,6 +343,7 @@ class PipeWireState:
 
     def poll(self, card=None) -> dict:
         """Blocking (pw-dump, pw-top): run it off the event loop."""
+        self.card = card
         env, owner = self.locate(card)
         dump = self.run(["pw-dump"], env) if env is not None else None
         try:
@@ -333,7 +371,8 @@ class PipeWireState:
             return None
         if name == "ForceQuantum":
             lo = max(self.values.get("MinQuantum") or 32,
-                     apollo_min_quantum(self.values.get("Rate")))
+                     apollo_min_quantum(self.values.get("Rate"),
+                                        card=self.card))
             hi = self.values.get("MaxQuantum") or 8192
             ok = n == 0 or (n > 0 and n & (n - 1) == 0 and lo <= n <= hi)
             key, effective = "clock.force-quantum", "Quantum"
@@ -350,8 +389,9 @@ class PipeWireState:
         return out
 
     def sync_latency(self, card, capture: int, playback: int):
-        """Blocking: set the Apollo nodes' ProcessLatency to the device's
-        own latency in frames (`pw-cli set-param`), where it differs.  A
+        """Blocking: set the ProcessLatency of ALSA card `card`'s nodes to
+        the device's own latency in frames (`pw-cli set-param`), where it
+        differs.  A
         PipeWire restart puts WirePlumber's figures back
         (configs/wireplumber/51-ua-apollo.conf); the next call corrects
         them.  Returns the [(node id, frames)] it set."""
@@ -362,7 +402,7 @@ class PipeWireState:
         except ValueError:
             objs = None
         done = []
-        for node, frames in latency_updates(objs, capture, playback):
+        for node, frames in latency_updates(objs, card, capture, playback):
             if self.run(["pw-cli", "set-param", str(node), "ProcessLatency",
                          f"{{ rate: {int(frames)}, ns: 0, quantum: 0.0 }}"],
                         env) is not None:

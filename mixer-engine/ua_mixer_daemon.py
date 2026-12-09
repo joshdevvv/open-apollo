@@ -2528,13 +2528,15 @@ class MixerDaemon:
     def _publish_buffer_sizes(self):
         """The /BufferSize menu: the powers of two from the shortest quantum
         the driver runs at the current rate (pipewire_state.
-        apollo_min_quantum: 32 at 48 kHz with period_irq_floor_us=500, else
-        64) up to 2048.  /BufferSizeListChanged is pulsed when it changes."""
+        apollo_min_quantum: 32 at 48 kHz with period_irq_floor_us=500 on a
+        card with the period-timer interrupt, else 64) up to 2048.  /BufferSizeListChanged is pulsed when it changes."""
         prop = self.state.get_prop_dict("/BufferSize")
         if prop is None:
             return
+        card = (find_apollo_card(self.hw_router.backend.device_path)
+                if self.hw_router else None)
         lo = pipewire_state.apollo_min_quantum(
-            self.state.get_value("/SampleRate/value"))
+            self.state.get_value("/SampleRate/value"), card=card)
         sizes = [{"value": q} for q in (32, 64, 128, 256, 512, 1024, 2048)
                  if q >= lo]
         if prop.get("values") == sizes:

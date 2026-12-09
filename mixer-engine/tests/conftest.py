@@ -192,6 +192,9 @@ def _no_live_driver_params(tmp_path_factory, monkeypatch):
     import pipewire_state
     monkeypatch.setattr(pipewire_state, "DRIVER_PARAMS",
                         str(tmp_path_factory.mktemp("ua_apollo_params")))
+    # nor the loaded driver's per-card state (/proc/asound/cardN/period_irq)
+    monkeypatch.setattr(pipewire_state, "ASOUND",
+                        str(tmp_path_factory.mktemp("asound")))
 
 
 @pytest.fixture(autouse=True)

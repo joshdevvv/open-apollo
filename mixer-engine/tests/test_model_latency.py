@@ -210,7 +210,25 @@ class TestBufferSizes:
     def sizes(self, tree):
         return [v["value"] for v in tree.get_prop_dict("/BufferSize")["values"]]
 
-    def test_32_only_where_the_driver_runs_it(self, daemon, tree, params):
+    @pytest.fixture
+    def card(self, monkeypatch, tmp_path):
+        """The Apollo is ALSA card 3; `card(fw_v2)` writes what its
+        /proc/asound/card3/period_irq says."""
+        import pipewire_state
+        import ua_mixer_daemon
+        root = tmp_path / "asound"
+        (root / "card3").mkdir(parents=True)
+        monkeypatch.setattr(pipewire_state, "ASOUND", str(root))
+        monkeypatch.setattr(ua_mixer_daemon, "find_apollo_card",
+                            lambda device=None: 3)
+
+        def put(fw_v2):
+            (root / "card3" / "period_irq").write_text(
+                f"period_irq 1\nfw_v2 {fw_v2}\ntransport 1\n")
+        return put
+
+    def test_32_only_where_the_driver_runs_it(self, daemon, tree, params, card):
+        card(1)
         tree.set("/SampleRate/value", 48000)
         daemon._publish_buffer_sizes()
         assert self.sizes(tree)[0] == 64            # 1 ms floor: 48 frames
@@ -223,3 +241,14 @@ class TestBufferSizes:
         params(period_irq="N")
         daemon._publish_buffer_sizes()
         assert self.sizes(tree)[0] == 128           # the hrtimer: 96 frames
+
+    def test_no_32_on_a_card_without_the_period_interrupt(self, daemon, tree,
+                                                          params, card):
+        """The driver shortens the floor only with period_irq=1 AND the
+        card's interrupt block (fw_v2); a v1 card stays on the 1 ms
+        hrtimer, 48 frames at 48 kHz."""
+        card(0)
+        params(period_irq="Y", period_irq_floor_us=500)
+        tree.set("/SampleRate/value", 48000)
+        daemon._publish_buffer_sizes()
+        assert self.sizes(tree)[0] == 64
